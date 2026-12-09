@@ -2,6 +2,7 @@ package jenkins.plugins.openstack.compute;
 
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -125,5 +126,82 @@ public class SingleUseGracePeriodTest {
         assertFalse(node.hasDisconnectGracePeriod());
         j.triggerOpenstackSlaveCleanup();
         assertNull(j.jenkins.getNode(node.getNodeName()));
+    }
+
+    @Test
+    public void automaticDeletionSurvivesReloadReconnectAndAnotherDisconnect() throws Exception {
+        JCloudsSlave node = provisionGraceAgent();
+        JCloudsComputer computer = node.getComputer();
+        computer.scheduleSingleUseDeletion();
+        computer.disconnect(new OfflineCause.ChannelTermination(new IOException("First connection loss")))
+                .get(10, TimeUnit.SECONDS);
+        assertTrue(node.hasDisconnectGracePeriod());
+        j.stopJnlpSlave(computer.getName());
+
+        // Reload the actual saved node to reproduce the loss of transient state on restart.
+        j.jenkins.getNodesObject().load();
+        JCloudsSlave restored = (JCloudsSlave) j.jenkins.getNode(node.getNodeName());
+        assertNotSame(node, restored);
+        assertNotNull(restored);
+        computer = restored.getComputer();
+        assertTrue(computer.isPendingDelete());
+        assertTrue(restored.hasDisconnectGracePeriod());
+
+        j.connectJnlpSlave(computer.getName());
+        long timeout = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while ((computer.getChannel() == null || restored.hasDisconnectGracePeriod()) && System.nanoTime() < timeout) {
+            Thread.sleep(100);
+        }
+        assertNotNull(computer.getChannel());
+        assertFalse(restored.hasDisconnectGracePeriod());
+        assertTrue(computer.isPendingDelete());
+        computer.disconnect(new OfflineCause.ChannelTermination(new IOException("Second connection loss")))
+                .get(10, TimeUnit.SECONDS);
+        assertTrue(restored.hasDisconnectGracePeriod());
+        j.triggerOpenstackSlaveCleanup();
+        assertNotNull(j.jenkins.getNode(restored.getNodeName()));
+        assertNotNull(JCloudsCloud.getByName(restored.getId().getCloudName())
+                .getOpenstack()
+                .getServerById(restored.getServerId()));
+    }
+
+    @Test
+    public void explicitDeletionResetIsSavedWithoutAnActiveDeadline() throws Exception {
+        JCloudsSlave node = provisionGraceAgent();
+        JCloudsComputer computer = node.getComputer();
+        computer.scheduleSingleUseDeletion();
+        assertFalse(node.hasDisconnectGracePeriod());
+        computer.doScheduleTermination();
+        computer.disconnect(new OfflineCause.ChannelTermination(new IOException("Connection loss")))
+                .get(10, TimeUnit.SECONDS);
+        j.stopJnlpSlave(computer.getName());
+
+        j.jenkins.getNodesObject().load();
+        JCloudsSlave restored = (JCloudsSlave) j.jenkins.getNode(node.getNodeName());
+        assertNotSame(node, restored);
+        computer = restored.getComputer();
+        // Reconnection establishes connectedSince as it would after a controller restart.
+        j.connectJnlpSlave(computer.getName());
+        long timeout = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+        while (computer.getChannel() == null && System.nanoTime() < timeout) {
+            Thread.sleep(100);
+        }
+        assertNotNull(computer.getChannel());
+        computer.disconnect(new OfflineCause.ChannelTermination(new IOException("Connection lost after reload")))
+                .get(10, TimeUnit.SECONDS);
+        assertFalse(restored.hasDisconnectGracePeriod());
+        j.triggerOpenstackSlaveCleanup();
+        assertNull(j.jenkins.getNode(restored.getNodeName()));
+    }
+
+    private JCloudsSlave provisionGraceAgent() throws Exception {
+        SlaveOptions options = j.defaultSlaveOptions()
+                .getBuilder()
+                .fsRoot(j.jenkins.getRootDir().toPath().resolve("agent").toString())
+                .disconnectGraceHours(1)
+                .build();
+        JCloudsCloud cloud =
+                j.configureSlaveLaunchingWithFloatingIP(j.dummyCloud(options, j.dummySlaveTemplate("label")));
+        return j.provision(cloud, "label");
     }
 }

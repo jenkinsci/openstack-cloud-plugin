@@ -457,7 +457,7 @@ public class JCloudsSlave extends AbstractCloudSlave implements TrackedItem {
 
     private volatile long disconnectGraceDeadline;
     private transient boolean cleanupDeletionStarted;
-    private transient boolean automaticDeletionPending;
+    private boolean automaticDeletionPending;
 
     synchronized void scheduleAutomaticDeletion(JCloudsComputer computer) {
         if (computer.isPendingDelete()) return;
@@ -542,8 +542,11 @@ public class JCloudsSlave extends AbstractCloudSlave implements TrackedItem {
     }
 
     synchronized void prepareExplicitDeletion() {
-        automaticDeletionPending = false;
-        clearDisconnectGracePeriod();
+        if (automaticDeletionPending || disconnectGraceDeadline != 0) {
+            automaticDeletionPending = false;
+            disconnectGraceDeadline = 0;
+            saveDisconnectGracePeriod();
+        }
     }
 
     private void saveDisconnectGracePeriod() {
