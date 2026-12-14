@@ -31,11 +31,14 @@ import hudson.util.ComboBoxModel;
 import hudson.util.FormValidation;
 import hudson.util.ListBoxModel;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 import javax.annotation.CheckForNull;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -202,14 +205,55 @@ public final class SlaveOptionsDescriptor extends OsAuthDescriptor<SlaveOptions>
     @RequirePOST
     public FormValidation doCheckFloatingIpPool(
             @QueryParameter String value,
-            @RelativePath("../../slaveOptions") @QueryParameter("floatingIpPool") String def) {
+            @RelativePath("../../slaveOptions") @QueryParameter("floatingIpPool") String def,
+            // authentication fields can be in two places relative to us.
+            @RelativePath("..") @QueryParameter("endPointUrl") String endPointUrlCloud,
+            @RelativePath("..") @QueryParameter("ignoreSsl") boolean ignoreSslCloud,
+            @RelativePath("../..") @QueryParameter("ignoreSsl") boolean ignoreSslTemplate,
+            @RelativePath("../..") @QueryParameter("endPointUrl") String endPointUrlTemplate,
+            @RelativePath("..") @QueryParameter("credentialsId") String credentialsIdCloud,
+            @RelativePath("../..") @QueryParameter("credentialsId") String credentialsIdTemplate,
+            @RelativePath("..") @QueryParameter("zone") String zoneCloud,
+            @RelativePath("../..") @QueryParameter("zone") String zoneTemplate,
+            @RelativePath("..") @QueryParameter("cleanfreq") long cleanfreqCloud,
+            @RelativePath("../..") @QueryParameter("cleanfreq") long cleanfreqTemplate) {
         Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+        final Function<Openstack, Collection<String>> available = Openstack::getSortedIpPools;
         if (Util.fixEmpty(value) == null) {
             String d = getDefault(def, opts().getFloatingIpPool());
-            if (d != null) return FormValidation.ok(def(d));
+            if (d != null) {
+                // an inherited value can disappear from OpenStack too
+                FormValidation inherited = checkStillOffered(
+                        d,
+                        "Floating IP pool",
+                        available,
+                        endPointUrlCloud,
+                        ignoreSslCloud || ignoreSslTemplate,
+                        endPointUrlTemplate,
+                        credentialsIdCloud,
+                        credentialsIdTemplate,
+                        zoneCloud,
+                        zoneTemplate,
+                        cleanfreqCloud,
+                        cleanfreqTemplate);
+                return inherited.kind == FormValidation.Kind.WARNING ? inherited : FormValidation.ok(def(d));
+            }
             // Not required
+            return OK;
         }
-        return OK;
+        return checkStillOffered(
+                value,
+                "Floating IP pool",
+                available,
+                endPointUrlCloud,
+                ignoreSslCloud || ignoreSslTemplate,
+                endPointUrlTemplate,
+                credentialsIdCloud,
+                credentialsIdTemplate,
+                zoneCloud,
+                zoneTemplate,
+                cleanfreqCloud,
+                cleanfreqTemplate);
     }
 
     @Restricted(DoNotUse.class)
@@ -252,14 +296,55 @@ public final class SlaveOptionsDescriptor extends OsAuthDescriptor<SlaveOptions>
     @RequirePOST
     public FormValidation doCheckHardwareId(
             @QueryParameter String value,
-            @RelativePath("../../slaveOptions") @QueryParameter("hardwareId") String def) {
+            @RelativePath("../../slaveOptions") @QueryParameter("hardwareId") String def,
+            // authentication fields can be in two places relative to us.
+            @RelativePath("..") @QueryParameter("endPointUrl") String endPointUrlCloud,
+            @RelativePath("..") @QueryParameter("ignoreSsl") boolean ignoreSslCloud,
+            @RelativePath("../..") @QueryParameter("ignoreSsl") boolean ignoreSslTemplate,
+            @RelativePath("../..") @QueryParameter("endPointUrl") String endPointUrlTemplate,
+            @RelativePath("..") @QueryParameter("credentialsId") String credentialsIdCloud,
+            @RelativePath("../..") @QueryParameter("credentialsId") String credentialsIdTemplate,
+            @RelativePath("..") @QueryParameter("zone") String zoneCloud,
+            @RelativePath("../..") @QueryParameter("zone") String zoneTemplate,
+            @RelativePath("..") @QueryParameter("cleanfreq") long cleanfreqCloud,
+            @RelativePath("../..") @QueryParameter("cleanfreq") long cleanfreqTemplate) {
         Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+        final Function<Openstack, Collection<String>> available =
+                os -> os.getSortedFlavors().stream().map(Flavor::getId).collect(Collectors.toList());
         if (Util.fixEmpty(value) == null) {
             String d = getDefault(def, opts().getHardwareId());
-            if (d != null) return FormValidation.ok(def(d));
+            if (d != null) {
+                // an inherited value can disappear from OpenStack too
+                FormValidation inherited = checkStillOffered(
+                        d,
+                        "Hardware",
+                        available,
+                        endPointUrlCloud,
+                        ignoreSslCloud || ignoreSslTemplate,
+                        endPointUrlTemplate,
+                        credentialsIdCloud,
+                        credentialsIdTemplate,
+                        zoneCloud,
+                        zoneTemplate,
+                        cleanfreqCloud,
+                        cleanfreqTemplate);
+                return inherited.kind == FormValidation.Kind.WARNING ? inherited : FormValidation.ok(def(d));
+            }
             return REQUIRED;
         }
-        return OK;
+        return checkStillOffered(
+                value,
+                "Hardware",
+                available,
+                endPointUrlCloud,
+                ignoreSslCloud || ignoreSslTemplate,
+                endPointUrlTemplate,
+                credentialsIdCloud,
+                credentialsIdTemplate,
+                zoneCloud,
+                zoneTemplate,
+                cleanfreqCloud,
+                cleanfreqTemplate);
     }
 
     @Restricted(DoNotUse.class)
@@ -487,12 +572,92 @@ public final class SlaveOptionsDescriptor extends OsAuthDescriptor<SlaveOptions>
     @RequirePOST
     public FormValidation doCheckKeyPairName(
             @QueryParameter String value,
-            @RelativePath("../../slaveOptions") @QueryParameter("keyPairName") String def) {
+            @RelativePath("../../slaveOptions") @QueryParameter("keyPairName") String def,
+            // authentication fields can be in two places relative to us.
+            @RelativePath("..") @QueryParameter("endPointUrl") String endPointUrlCloud,
+            @RelativePath("..") @QueryParameter("ignoreSsl") boolean ignoreSslCloud,
+            @RelativePath("../..") @QueryParameter("ignoreSsl") boolean ignoreSslTemplate,
+            @RelativePath("../..") @QueryParameter("endPointUrl") String endPointUrlTemplate,
+            @RelativePath("..") @QueryParameter("credentialsId") String credentialsIdCloud,
+            @RelativePath("../..") @QueryParameter("credentialsId") String credentialsIdTemplate,
+            @RelativePath("..") @QueryParameter("zone") String zoneCloud,
+            @RelativePath("../..") @QueryParameter("zone") String zoneTemplate,
+            @RelativePath("..") @QueryParameter("cleanfreq") long cleanfreqCloud,
+            @RelativePath("../..") @QueryParameter("cleanfreq") long cleanfreqTemplate) {
         Jenkins.get().checkPermission(Jenkins.ADMINISTER);
+        final Function<Openstack, Collection<String>> available = Openstack::getSortedKeyPairNames;
         if (Util.fixEmpty(value) == null) {
             String d = getDefault(def, opts().getKeyPairName());
-            if (d != null) return FormValidation.ok(def(d));
+            if (d != null) {
+                // an inherited value can disappear from OpenStack too
+                FormValidation inherited = checkStillOffered(
+                        d,
+                        "Key pair",
+                        available,
+                        endPointUrlCloud,
+                        ignoreSslCloud || ignoreSslTemplate,
+                        endPointUrlTemplate,
+                        credentialsIdCloud,
+                        credentialsIdTemplate,
+                        zoneCloud,
+                        zoneTemplate,
+                        cleanfreqCloud,
+                        cleanfreqTemplate);
+                return inherited.kind == FormValidation.Kind.WARNING ? inherited : FormValidation.ok(def(d));
+            }
             return OK;
+        }
+        return checkStillOffered(
+                value,
+                "Key pair",
+                available,
+                endPointUrlCloud,
+                ignoreSslCloud || ignoreSslTemplate,
+                endPointUrlTemplate,
+                credentialsIdCloud,
+                credentialsIdTemplate,
+                zoneCloud,
+                zoneTemplate,
+                cleanfreqCloud,
+                cleanfreqTemplate);
+    }
+
+    /**
+     * Warn when a value kept by a fill method is no longer offered by OpenStack.
+     *
+     * <p>The fill methods keep the saved value in the list even when OpenStack stops offering it, so the form would
+     * show it as a normal choice. Lookup failures are not reported, as the value may still be valid.
+     */
+    private static FormValidation checkStillOffered(
+            String value,
+            String what,
+            Function<Openstack, Collection<String>> available,
+            String endPointUrlCloud,
+            boolean ignoreSsl,
+            String endPointUrlTemplate,
+            String credentialsIdCloud,
+            String credentialsIdTemplate,
+            String zoneCloud,
+            String zoneTemplate,
+            long cleanfreqCloud,
+            long cleanfreqTemplate) {
+        final String endPointUrl = getDefault(endPointUrlCloud, endPointUrlTemplate);
+        final String credentialsId = getDefault(credentialsIdCloud, credentialsIdTemplate);
+        final String zone = getDefault(zoneCloud, zoneTemplate);
+        final long cleanfreq = cleanfreqCloud + cleanfreqTemplate;
+        try {
+            final OpenstackCredential openstackCredential = OpenstackCredentials.getCredential(credentialsId);
+            if (!haveAuthDetails(endPointUrl, openstackCredential, zone)) return OK;
+            final Openstack openstack =
+                    Openstack.Factory.get(endPointUrl, ignoreSsl, openstackCredential, zone, cleanfreq);
+            if (!available.apply(openstack).contains(value)) {
+                return FormValidation.warning(
+                        what + " " + value + " is not offered by OpenStack, so provisioning will likely fail");
+            }
+        } catch (AuthenticationException | FormValidation | ConnectionException ex) {
+            LOGGER.log(Level.FINEST, "Openstack call failed", ex);
+        } catch (Exception ex) {
+            LOGGER.log(Level.SEVERE, ex.getMessage(), ex);
         }
         return OK;
     }

@@ -2,6 +2,7 @@ package jenkins.plugins.openstack.compute;
 
 import static hudson.util.FormValidation.Kind.ERROR;
 import static hudson.util.FormValidation.Kind.OK;
+import static hudson.util.FormValidation.Kind.WARNING;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.startsWith;
@@ -39,6 +40,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.openstack4j.api.exceptions.AuthenticationException;
+import org.openstack4j.model.compute.Flavor;
 import org.openstack4j.model.compute.ext.AvailabilityZone;
 
 /**
@@ -234,6 +236,200 @@ public class SlaveOptionsDescriptorTest {
                 value, def, "OSurl", false, "OSurl", openstackAuth, openstackAuth, "OSzone", "OSzone", 10000, 10000);
 
         assertThat(actual, j.validateAs(FormValidation.warning("Ambiguity warning: Multiple zones found.")));
+    }
+
+    @Test
+    public void doCheckHardwareIdWarnsWhenFlavorIsNoLongerOffered() {
+        final Flavor flavor = mock(Flavor.class);
+        when(flavor.getId()).thenReturn("offered-flavor");
+        final Openstack os = j.fakeOpenstackFactory();
+        doReturn(Collections.singletonList(flavor)).when(os).getSortedFlavors();
+        final String auth = j.dummyCredentials();
+
+        assertThat(
+                d.doCheckHardwareId(
+                        "removed-flavor",
+                        "",
+                        "OSurl",
+                        false,
+                        false,
+                        "OSurl",
+                        auth,
+                        auth,
+                        "OSzone",
+                        "OSzone",
+                        10000,
+                        10000),
+                j.validateAs(
+                        WARNING,
+                        "Hardware removed-flavor is not offered by OpenStack, so provisioning will likely fail"));
+        assertThat(
+                d.doCheckHardwareId(
+                        "offered-flavor",
+                        "",
+                        "OSurl",
+                        false,
+                        false,
+                        "OSurl",
+                        auth,
+                        auth,
+                        "OSzone",
+                        "OSzone",
+                        10000,
+                        10000),
+                j.validateAs(OK, null));
+        assertThat(
+                d.doCheckHardwareId(
+                        null, null, "OSurl", false, false, "OSurl", auth, auth, "OSzone", "OSzone", 10000, 10000),
+                j.validateAs(ERROR, "Required"));
+    }
+
+    @Test
+    public void doCheckFloatingIpPoolWarnsWhenPoolIsNoLongerOffered() {
+        final Openstack os = j.fakeOpenstackFactory();
+        doReturn(Collections.singletonList("offered-pool")).when(os).getSortedIpPools();
+        final String auth = j.dummyCredentials();
+
+        assertThat(
+                d.doCheckFloatingIpPool(
+                        "removed-pool",
+                        "",
+                        "OSurl",
+                        false,
+                        false,
+                        "OSurl",
+                        auth,
+                        auth,
+                        "OSzone",
+                        "OSzone",
+                        10000,
+                        10000),
+                j.validateAs(
+                        WARNING,
+                        "Floating IP pool removed-pool is not offered by OpenStack, so provisioning will likely fail"));
+        assertThat(
+                d.doCheckFloatingIpPool(
+                        "offered-pool",
+                        "",
+                        "OSurl",
+                        false,
+                        false,
+                        "OSurl",
+                        auth,
+                        auth,
+                        "OSzone",
+                        "OSzone",
+                        10000,
+                        10000),
+                j.validateAs(OK, null));
+        assertThat(
+                d.doCheckFloatingIpPool(
+                        "", "", "OSurl", false, false, "OSurl", auth, auth, "OSzone", "OSzone", 10000, 10000),
+                j.validateAs(OK, null));
+    }
+
+    @Test
+    public void doCheckKeyPairNameWarnsWhenKeyPairIsNoLongerOffered() {
+        final Openstack os = j.fakeOpenstackFactory();
+        doReturn(Collections.singletonList("offered-key")).when(os).getSortedKeyPairNames();
+        final String auth = j.dummyCredentials();
+
+        assertThat(
+                d.doCheckKeyPairName(
+                        "removed-key",
+                        "",
+                        "OSurl",
+                        false,
+                        false,
+                        "OSurl",
+                        auth,
+                        auth,
+                        "OSzone",
+                        "OSzone",
+                        10000,
+                        10000),
+                j.validateAs(
+                        WARNING, "Key pair removed-key is not offered by OpenStack, so provisioning will likely fail"));
+        assertThat(
+                d.doCheckKeyPairName(
+                        "offered-key",
+                        "",
+                        "OSurl",
+                        false,
+                        false,
+                        "OSurl",
+                        auth,
+                        auth,
+                        "OSzone",
+                        "OSzone",
+                        10000,
+                        10000),
+                j.validateAs(OK, null));
+    }
+
+    @Test
+    public void doCheckHardwareIdWarnsWhenInheritedFlavorIsNoLongerOffered() {
+        final Flavor flavor = mock(Flavor.class);
+        when(flavor.getId()).thenReturn("offered-flavor");
+        final Openstack os = j.fakeOpenstackFactory();
+        doReturn(Collections.singletonList(flavor)).when(os).getSortedFlavors();
+        final String auth = j.dummyCredentials();
+
+        // the template leaves the field blank and inherits the cloud's value
+        assertThat(
+                d.doCheckHardwareId(
+                        "", "removed-flavor", null, false, false, "OSurl", null, auth, null, "OSzone", 0, 10000),
+                j.validateAs(
+                        WARNING,
+                        "Hardware removed-flavor is not offered by OpenStack, so provisioning will likely fail"));
+        assertThat(
+                d.doCheckHardwareId(
+                        "", "offered-flavor", null, false, false, "OSurl", null, auth, null, "OSzone", 0, 10000),
+                j.validateAs(OK, "Inherited value: offered-flavor"));
+    }
+
+    @Test
+    public void doCheckDropdownsDoNotWarnWhenOpenstackCannotBeQueried() {
+        final String auth = j.dummyCredentials();
+        final Openstack os = j.fakeOpenstackFactory();
+        doThrow(new AuthenticationException("Not this time", 401)).when(os).getSortedFlavors();
+        doThrow(new AuthenticationException("Not this time", 401)).when(os).getSortedIpPools();
+        doThrow(new AuthenticationException("Not this time", 401)).when(os).getSortedKeyPairNames();
+
+        assertThat(
+                d.doCheckHardwareId(
+                        "any", "", "OSurl", false, false, "OSurl", auth, auth, "OSzone", "OSzone", 10000, 10000),
+                j.validateAs(OK, null));
+        assertThat(
+                d.doCheckFloatingIpPool(
+                        "any", "", "OSurl", false, false, "OSurl", auth, auth, "OSzone", "OSzone", 10000, 10000),
+                j.validateAs(OK, null));
+        assertThat(
+                d.doCheckKeyPairName(
+                        "any", "", "OSurl", false, false, "OSurl", auth, auth, "OSzone", "OSzone", 10000, 10000),
+                j.validateAs(OK, null));
+        // Without authentication details there is nothing to ask
+        assertThat(
+                d.doCheckHardwareId("any", "", null, false, false, null, null, null, null, null, 0, 0),
+                j.validateAs(OK, null));
+    }
+
+    @Test
+    public void doCheckDropdownsUseIgnoreSslFromTheCloudOfATemplate() throws Exception {
+        final String auth = j.dummyCredentials();
+        final Openstack os = mock(Openstack.class);
+        doReturn(Collections.emptyList()).when(os).getSortedKeyPairNames();
+        final Openstack.FactoryEP factory = j.mockOpenstackFactory();
+        when(factory.getOpenstack(anyString(), anyBoolean(), any(OpenstackCredential.class), anyString(), anyLong()))
+                .thenReturn(os);
+
+        // the template's options only see the cloud's ignoreSsl two levels up
+        assertThat(
+                d.doCheckKeyPairName(
+                        "removed-key", "", null, false, true, "OSurl", null, auth, null, "OSzone", 0, 10000),
+                j.validateAs(
+                        WARNING, "Key pair removed-key is not offered by OpenStack, so provisioning will likely fail"));
+        verify(factory).getOpenstack(eq("OSurl"), eq(true), any(OpenstackCredential.class), eq("OSzone"), eq(10000L));
     }
 
     @Test
