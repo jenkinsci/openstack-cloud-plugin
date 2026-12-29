@@ -12,19 +12,23 @@ import static org.junit.Assert.assertTrue;
 import static org.mockito.Matchers.eq;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import hudson.Launcher;
 import hudson.XmlFile;
 import hudson.model.AbstractBuild;
+import hudson.model.AsyncPeriodicWork;
 import hudson.model.BuildListener;
 import hudson.model.FreeStyleBuild;
 import hudson.model.FreeStyleProject;
 import hudson.model.Result;
+import hudson.model.TaskListener;
 import hudson.model.User;
 import hudson.node_monitors.DiskSpaceMonitorDescriptor;
 import hudson.slaves.OfflineCause;
+import hudson.util.FormValidation;
 import hudson.util.OneShotEvent;
 import java.io.IOException;
 import java.util.Arrays;
@@ -34,9 +38,12 @@ import java.util.NoSuchElementException;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import javax.annotation.CheckForNull;
+import javax.annotation.Nonnull;
 import jenkins.model.InterruptedBuildAction;
 import jenkins.model.Jenkins;
 import jenkins.plugins.openstack.PluginTestRule;
+import jenkins.plugins.openstack.compute.auth.OpenstackCredential;
 import jenkins.plugins.openstack.compute.internal.DestroyMachine;
 import jenkins.plugins.openstack.compute.internal.Openstack;
 import jenkins.plugins.openstack.compute.slaveopts.LauncherFactory;
@@ -47,6 +54,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.TestBuilder;
+import org.openstack4j.api.exceptions.ConnectionException;
 import org.openstack4j.model.compute.Server;
 
 /**
@@ -445,6 +453,224 @@ public class JCloudsCleanupThreadTest {
         j.triggerOpenstackSlaveCleanup();
 
         assertThat(j.jenkins.getNodes(), Matchers.iterableWithSize(1));
+    }
+
+    @Test
+    @Issue("JENKINS-76136")
+    public void failingCloudUpdatesLastCleanTimeAndDoesNotBlockHealthyCloud() throws Exception {
+        String credentialsId = j.dummyCredentials();
+        Openstack failingOs = mock(Openstack.class);
+        Openstack healthyOs = mock(Openstack.class);
+        when(failingOs.getRunningNodes())
+                .thenThrow(new ConnectionException("timed out", 0, new IOException("timed out")));
+        when(healthyOs.getRunningNodes()).thenReturn(emptyList());
+        when(healthyOs.getFreeFipIds()).thenReturn(Collections.singletonList("leaked-healthy"));
+
+        Openstack.FactoryEP.replace(new Openstack.FactoryEP() {
+            @Override
+            public @Nonnull Openstack getOpenstack(
+                    @Nonnull String endPointUrl,
+                    boolean ignoreSsl,
+                    @Nonnull OpenstackCredential openstackCredential,
+                    @CheckForNull String region,
+                    @Nonnull long cleanfreq)
+                    throws FormValidation {
+                return "https://failing.example".equals(endPointUrl) ? failingOs : healthyOs;
+            }
+        });
+
+        JCloudsCloud failingCloud = new JCloudsCloud(
+                "failing-cloud",
+                "https://failing.example",
+                false,
+                "zone",
+                60,
+                j.defaultSlaveOptions(),
+                emptyList(),
+                credentialsId);
+        JCloudsCloud healthyCloud = new JCloudsCloud(
+                "healthy-cloud",
+                "https://healthy.example",
+                false,
+                "zone",
+                60,
+                j.defaultSlaveOptions(),
+                emptyList(),
+                credentialsId);
+        failingCloud.setLastCleanTime(0);
+        healthyCloud.setLastCleanTime(0);
+        j.jenkins.clouds.add(failingCloud);
+        j.jenkins.clouds.add(healthyCloud);
+
+        JCloudsCleanupThread cleanup =
+                j.jenkins.getExtensionList(AsyncPeriodicWork.class).get(JCloudsCleanupThread.class);
+        cleanup.execute(TaskListener.NULL);
+
+        verify(healthyOs).destroyFip("leaked-healthy");
+        assertTrue(failingCloud.getLastCleanTime() > 0);
+        assertTrue(healthyCloud.getLastCleanTime() > 0);
+
+        cleanup.execute(TaskListener.NULL);
+        verify(failingOs, times(1)).getRunningNodes();
+        verify(healthyOs, times(1)).getRunningNodes();
+    }
+
+    @Test
+    @Issue("JENKINS-76136")
+    public void cleanOrphanedFipsContinuesAfterCloudWithNoLeakedFips() throws Exception {
+        String credentialsId = j.dummyCredentials();
+        Openstack os1 = mock(Openstack.class);
+        Openstack os2 = mock(Openstack.class);
+        when(os1.getRunningNodes()).thenReturn(emptyList());
+        when(os1.getFreeFipIds()).thenReturn(emptyList());
+        when(os2.getRunningNodes()).thenReturn(emptyList());
+        when(os2.getFreeFipIds()).thenReturn(Collections.singletonList("leaked-2"));
+
+        Openstack.FactoryEP.replace(new Openstack.FactoryEP() {
+            @Override
+            public @Nonnull Openstack getOpenstack(
+                    @Nonnull String endPointUrl,
+                    boolean ignoreSsl,
+                    @Nonnull OpenstackCredential openstackCredential,
+                    @CheckForNull String region,
+                    @Nonnull long cleanfreq)
+                    throws FormValidation {
+                return "https://one.example".equals(endPointUrl) ? os1 : os2;
+            }
+        });
+
+        j.jenkins.clouds.add(new JCloudsCloud(
+                "cloud-1",
+                "https://one.example",
+                false,
+                "zone",
+                60,
+                j.defaultSlaveOptions(),
+                emptyList(),
+                credentialsId));
+        j.jenkins.clouds.add(new JCloudsCloud(
+                "cloud-2",
+                "https://two.example",
+                false,
+                "zone",
+                60,
+                j.defaultSlaveOptions(),
+                emptyList(),
+                credentialsId));
+
+        j.triggerOpenstackSlaveCleanup();
+
+        verify(os2).destroyFip("leaked-2");
+    }
+
+    @Test
+    @Issue("JENKINS-76136")
+    public void orphanedComputerWithoutCloudDoesNotAbortCleanupForOtherClouds() throws Exception {
+        JCloudsCloud deletedCloud =
+                j.configureSlaveLaunchingWithFloatingIP(j.dummyCloud(j.dummySlaveTemplate("orphan-label")));
+        FreeStyleProject p = j.createFreeStyleProject();
+        p.setAssignedLabel(get("orphan-label"));
+        BuildBlocker blocker = new BuildBlocker();
+        p.getBuildersList().add(blocker);
+
+        FreeStyleBuild build = p.scheduleBuild2(0).getStartCondition().get();
+        blocker.enter.block();
+        try {
+            assertTrue(build.isBuilding());
+
+            j.jenkins.clouds.remove(deletedCloud);
+
+            String credentialsId = j.dummyCredentials();
+            Openstack healthyOs = j.fakeOpenstackFactory();
+            when(healthyOs.getRunningNodes()).thenReturn(emptyList());
+            when(healthyOs.getFreeFipIds()).thenReturn(Collections.singletonList("leaked-after-orphan"));
+            JCloudsCloud healthyCloud = new JCloudsCloud(
+                    "healthy-cloud",
+                    "https://healthy.example",
+                    false,
+                    "zone",
+                    60,
+                    j.defaultSlaveOptions(),
+                    emptyList(),
+                    credentialsId);
+            healthyCloud.setLastCleanTime(0);
+            j.jenkins.clouds.add(healthyCloud);
+
+            JCloudsCleanupThread cleanup =
+                    j.jenkins.getExtensionList(AsyncPeriodicWork.class).get(JCloudsCleanupThread.class);
+            cleanup.execute(TaskListener.NULL);
+
+            verify(healthyOs).destroyFip("leaked-after-orphan");
+            assertTrue(build.isBuilding());
+        } finally {
+            blocker.signalDone();
+            j.waitUntilNoActivity();
+        }
+    }
+
+    @Test
+    @Issue("JENKINS-76136")
+    public void transientServerLookupFailureDoesNotAbortBuildAndUpdatesLastCleanTime() throws Exception {
+        JCloudsCloud cloud = j.configureSlaveLaunchingWithFloatingIP(j.dummyCloud(j.dummySlaveTemplate("label")));
+        cloud.setCleanfreq(60);
+        Openstack os = cloud.getOpenstack();
+
+        FreeStyleProject p = j.createFreeStyleProject();
+        p.setAssignedLabel(get("label"));
+        BuildBlocker blocker = new BuildBlocker();
+        p.getBuildersList().add(blocker);
+
+        FreeStyleBuild build = p.scheduleBuild2(0).getStartCondition().get();
+        blocker.enter.block();
+        try {
+            assertTrue(build.isBuilding());
+
+            when(os.getRunningNodes()).thenReturn(emptyList());
+            String serverId = JCloudsComputer.getAll().get(0).getNode().getServerId();
+            doThrow(new ConnectionException("timed out", 0, new IOException("timed out")))
+                    .when(os)
+                    .getServerById(eq(serverId));
+
+            cloud.setLastCleanTime(0);
+            JCloudsCleanupThread cleanup =
+                    j.jenkins.getExtensionList(AsyncPeriodicWork.class).get(JCloudsCleanupThread.class);
+            cleanup.execute(TaskListener.NULL);
+
+            assertTrue(build.isBuilding());
+            assertTrue(cloud.getLastCleanTime() > 0);
+        } finally {
+            blocker.signalDone();
+            j.waitUntilNoActivity();
+        }
+    }
+
+    @Test
+    @Issue("JENKINS-76136")
+    public void recurrencePeriodMatchesMinimumCleanFrequency() {
+        assertEquals(TimeUnit.SECONDS.toMillis(10), JCloudsCleanupThread.recurrencePeriod(false));
+        assertEquals(Long.MAX_VALUE, JCloudsCleanupThread.recurrencePeriod(true));
+    }
+
+    @Test
+    @Issue("JENKINS-76136")
+    public void legacyConfigWithoutCleanfreqDefaultsToTenSeconds() throws Exception {
+        String credentialsId = j.dummyCredentials();
+        JCloudsCloud original = new JCloudsCloud(
+                "legacy-cloud",
+                "https://legacy.example",
+                false,
+                "zone",
+                60,
+                j.defaultSlaveOptions(),
+                emptyList(),
+                credentialsId);
+        String xmlWithoutCleanfreq = Jenkins.XSTREAM2
+                .toXML(original)
+                .replaceAll("<cleanfreq>.*?</cleanfreq>", "")
+                .replaceAll("<lastCleanTime>.*?</lastCleanTime>", "");
+
+        JCloudsCloud deserialized = (JCloudsCloud) Jenkins.XSTREAM2.fromXML(xmlWithoutCleanfreq);
+        assertEquals(10L, deserialized.getCleanfreq());
     }
 
     public static class BuildBlocker extends TestBuilder {

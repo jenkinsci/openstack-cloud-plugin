@@ -217,6 +217,10 @@ public class JCloudsCloud extends Cloud implements SlaveOptions.Holder {
             }
         }
 
+        if (cleanfreq <= 0) {
+            cleanfreq = 10;
+        }
+
         return this;
     }
 
@@ -264,7 +268,7 @@ public class JCloudsCloud extends Cloud implements SlaveOptions.Holder {
 
     @DataBoundSetter
     public void setCleanfreq(@Nonnull long cleanfreq) {
-        this.cleanfreq = cleanfreq;
+        this.cleanfreq = cleanfreq <= 0 ? 10 : cleanfreq;
     }
 
     /**
