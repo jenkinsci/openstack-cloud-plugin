@@ -6,15 +6,22 @@ import hudson.model.AsyncPeriodicWork;
 import hudson.model.Executor;
 import hudson.model.Result;
 import hudson.model.TaskListener;
+import hudson.slaves.Cloud;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import javax.annotation.CheckForNull;
 import javax.annotation.Nonnull;
 import jenkins.model.CauseOfInterruption;
+import jenkins.model.Jenkins;
 import jenkins.plugins.openstack.compute.internal.DestroyMachine;
 import jenkins.plugins.openstack.compute.internal.Openstack;
 import org.jenkinsci.plugins.resourcedisposer.AsyncResourceDisposer;
@@ -42,64 +49,101 @@ public final class JCloudsCleanupThread extends AsyncPeriodicWork {
 
     @Override
     public long getRecurrencePeriod() {
-        return Functions.getIsUnitTest() ? Long.MAX_VALUE : 1000;
+        return recurrencePeriod(Functions.getIsUnitTest());
+    }
+
+    static long recurrencePeriod(boolean isUnitTest) {
+        return isUnitTest ? Long.MAX_VALUE : TimeUnit.SECONDS.toMillis(10);
     }
 
     @Override
     public void execute(TaskListener listener) {
+        long passStartedAt = System.currentTimeMillis();
+        List<JCloudsCloud> dueClouds = getDueClouds(passStartedAt);
+        Set<JCloudsCloud> dueCloudSet = Collections.newSetFromMap(new IdentityHashMap<>());
+        dueCloudSet.addAll(dueClouds);
+        Set<JCloudsCloud> failedClouds = Collections.newSetFromMap(new IdentityHashMap<>());
 
         try {
-            terminateNodesPendingDeletion();
+            terminateNodesPendingDeletion(dueCloudSet);
 
-            @Nonnull HashMap<JCloudsCloud, List<Server>> runningServers = destroyServersOutOfScope();
+            @Nonnull
+            HashMap<JCloudsCloud, List<Server>> runningServers = destroyServersOutOfScope(dueClouds, failedClouds);
 
-            terminatesNodesWithoutServers(runningServers);
+            terminatesNodesWithoutServers(runningServers, dueCloudSet, failedClouds);
 
-            cleanOrphanedFips();
-
-            setCloudLastCleanTime();
-
-        } catch (JCloudsCloud.LoginFailure ex) {
-            LOGGER.log(Level.WARNING, "Unable to authenticate: " + ex.getMessage());
+            cleanOrphanedFips(dueClouds, failedClouds);
         } catch (Throwable ex) {
             LOGGER.log(Level.SEVERE, "Unable to perform the cleanup", ex);
-        }
-    }
-
-    private void cleanOrphanedFips() {
-        for (JCloudsCloud cloud : JCloudsCloud.getClouds()) {
-            if ((System.currentTimeMillis() - cloud.getLastCleanTime()) < cloud.getCleanfreqToMillis()) continue;
-            Openstack openstack = cloud.getOpenstack();
-
-            List<String> leaked = openstack.getFreeFipIds();
-            if (leaked.isEmpty()) return;
-
-            LOGGER.info("Cleaning up floating IPs leaked from cloud " + cloud.name + ": " + leaked);
-
-            for (String fip : leaked) {
-                try {
-                    openstack.destroyFip(fip);
-                } catch (Exception ex) {
-                    LOGGER.log(
-                            Level.WARNING,
-                            "Unable to release floating IP " + fip + " leaked from cloud " + cloud.name,
-                            ex);
-                }
+            failedClouds.addAll(dueClouds);
+        } finally {
+            long finishedAt = System.currentTimeMillis();
+            for (JCloudsCloud cloud : dueClouds) {
+                cloud.setLastCleanTime(failedClouds.contains(cloud) ? finishedAt : passStartedAt);
             }
         }
     }
 
-    private void setCloudLastCleanTime() {
+    private static List<JCloudsCloud> getDueClouds(long nowMillis) {
+        List<JCloudsCloud> dueClouds = new ArrayList<>();
         for (JCloudsCloud cloud : JCloudsCloud.getClouds()) {
-            if ((System.currentTimeMillis() - cloud.getLastCleanTime()) < cloud.getCleanfreqToMillis()) continue;
-            cloud.setLastCleanTime(System.currentTimeMillis());
+            if ((nowMillis - cloud.getLastCleanTime()) >= cloud.getCleanfreqToMillis()) {
+                dueClouds.add(cloud);
+            }
+        }
+        return dueClouds;
+    }
+
+    private static @CheckForNull JCloudsCloud findCloud(@Nonnull String name) {
+        Cloud cloud = Jenkins.get().clouds.getByName(name);
+        return cloud instanceof JCloudsCloud ? (JCloudsCloud) cloud : null;
+    }
+
+    private static void recordCloudFailure(
+            Set<JCloudsCloud> failedClouds, JCloudsCloud cloud, String action, Exception ex) {
+        failedClouds.add(cloud);
+        if (ex instanceof JCloudsCloud.LoginFailure) {
+            LOGGER.log(
+                    Level.WARNING,
+                    "Unable to authenticate while attempting to " + action + " for cloud " + cloud.name + ": "
+                            + ex.getMessage());
+        } else {
+            LOGGER.log(Level.SEVERE, "Unable to " + action + " for cloud " + cloud.name, ex);
         }
     }
 
-    private void terminateNodesPendingDeletion() {
+    private void cleanOrphanedFips(List<JCloudsCloud> dueClouds, Set<JCloudsCloud> failedClouds) {
+        for (JCloudsCloud cloud : dueClouds) {
+            if (failedClouds.contains(cloud)) continue;
+
+            try {
+                Openstack openstack = cloud.getOpenstack();
+
+                List<String> leaked = openstack.getFreeFipIds();
+                if (leaked.isEmpty()) continue;
+
+                LOGGER.info("Cleaning up floating IPs leaked from cloud " + cloud.name + ": " + leaked);
+
+                for (String fip : leaked) {
+                    try {
+                        openstack.destroyFip(fip);
+                    } catch (Exception ex) {
+                        LOGGER.log(
+                                Level.WARNING,
+                                "Unable to release floating IP " + fip + " leaked from cloud " + cloud.name,
+                                ex);
+                    }
+                }
+            } catch (Exception ex) {
+                recordCloudFailure(failedClouds, cloud, "clean orphaned floating IPs", ex);
+            }
+        }
+    }
+
+    private void terminateNodesPendingDeletion(Set<JCloudsCloud> dueClouds) {
         for (final JCloudsComputer comp : JCloudsComputer.getAll()) {
-            JCloudsCloud cloud = JCloudsCloud.getByName(comp.getId().getCloudName());
-            if ((System.currentTimeMillis() - cloud.getLastCleanTime()) < cloud.getCleanfreqToMillis()) continue;
+            JCloudsCloud cloud = findCloud(comp.getId().getCloudName());
+            if (cloud != null && !dueClouds.contains(cloud)) continue;
             if (!comp.isIdle()) continue;
 
             final JCloudsSlave node = comp.getNode();
@@ -185,32 +229,45 @@ public final class JCloudsCleanupThread extends AsyncPeriodicWork {
     /**
      * @return Servers not destroyed as they are in scope.
      */
-    private @Nonnull HashMap<JCloudsCloud, List<Server>> destroyServersOutOfScope() {
+    private @Nonnull HashMap<JCloudsCloud, List<Server>> destroyServersOutOfScope(
+            List<JCloudsCloud> dueClouds, Set<JCloudsCloud> failedClouds) {
         HashMap<JCloudsCloud, List<Server>> runningServers = new HashMap<>();
-        for (JCloudsCloud jc : JCloudsCloud.getClouds()) {
-            if ((System.currentTimeMillis() - jc.getLastCleanTime()) < jc.getCleanfreqToMillis()) continue;
-            runningServers.put(jc, new ArrayList<>());
-            List<Server> servers = jc.getOpenstack().getRunningNodes();
-            for (Server server : servers) {
-                ServerScope scope = ServerScope.extract(server);
-                if (scope.isOutOfScope(server) && !isHeld(jc.name, server.getId())) {
-                    LOGGER.info("Server " + server.getName() + " run out of its scope " + scope + ". Terminating: "
-                            + server);
-                    AsyncResourceDisposer.get().dispose(new DestroyMachine(jc.name, server.getId()));
-                } else {
-                    runningServers.get(jc).add(server);
+        for (JCloudsCloud jc : dueClouds) {
+            try {
+                List<Server> inScope = new ArrayList<>();
+                List<Server> servers = jc.getOpenstack().getRunningNodes();
+                for (Server server : servers) {
+                    ServerScope scope = ServerScope.extract(server);
+                    if (scope.isOutOfScope(server) && !isHeld(jc.name, server.getId())) {
+                        LOGGER.info("Server " + server.getName() + " run out of its scope " + scope + ". Terminating: "
+                                + server);
+                        AsyncResourceDisposer.get().dispose(new DestroyMachine(jc.name, server.getId()));
+                    } else {
+                        inScope.add(server);
+                    }
                 }
+                runningServers.put(jc, inScope);
+            } catch (Exception ex) {
+                recordCloudFailure(failedClouds, jc, "clean up servers", ex);
             }
         }
 
         return runningServers;
     }
 
-    private void terminatesNodesWithoutServers(@Nonnull HashMap<JCloudsCloud, List<Server>> runningServers) {
+    private void terminatesNodesWithoutServers(
+            @Nonnull HashMap<JCloudsCloud, List<Server>> runningServers,
+            Set<JCloudsCloud> dueClouds,
+            Set<JCloudsCloud> failedClouds) {
         Map<String, JCloudsComputer> jenkinsComputers = new HashMap<>();
         for (JCloudsComputer computer : JCloudsComputer.getAll()) {
-            JCloudsCloud cloud = JCloudsCloud.getByName(computer.getId().getCloudName());
-            if ((System.currentTimeMillis() - cloud.getLastCleanTime()) < cloud.getCleanfreqToMillis()) continue;
+            String cloudName = computer.getId().getCloudName();
+            JCloudsCloud cloud = findCloud(cloudName);
+            if (cloud == null) {
+                LOGGER.warning("The cloud " + cloudName + " does not longer exists for " + computer.getName());
+                continue;
+            }
+            if (!dueClouds.contains(cloud) || failedClouds.contains(cloud)) continue;
 
             JCloudsSlave node = computer.getNode();
             if (node != null) {
@@ -229,10 +286,8 @@ public final class JCloudsCleanupThread extends AsyncPeriodicWork {
             JCloudsComputer computer = entry.getValue();
             String id = entry.getKey();
             String cloudName = computer.getId().getCloudName();
-            JCloudsCloud cloud;
-            try {
-                cloud = JCloudsCloud.getByName(cloudName);
-            } catch (IllegalArgumentException e) {
+            JCloudsCloud cloud = findCloud(cloudName);
+            if (cloud == null) {
                 LOGGER.warning("The cloud " + cloudName + " does not longer exists for " + computer.getName());
                 // TODO: we ware unable to perform the double lookup - keeping the node alive. Once we are confident
                 // enough in this, we can do the cleanup anyway
@@ -249,6 +304,10 @@ public final class JCloudsCleanupThread extends AsyncPeriodicWork {
                 }
             } catch (NoSuchElementException expected) {
                 // Gone as expected
+            } catch (Exception ex) {
+                recordCloudFailure(
+                        failedClouds, cloud, "verify OpenStack server " + id + " for " + computer.getName(), ex);
+                continue;
             }
 
             String msg = "OpenStack server (" + id + ") is not running for computer " + computer.getName()
